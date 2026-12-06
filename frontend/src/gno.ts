@@ -1,6 +1,10 @@
 import { GnoJSONRPCProvider } from "@gnolang/gno-js-client";
 
 export const RPC_URL = "https://rpc.onyx.testnets.gno.land:443";
+// Alias for the same Onyx testnet — used only if the primary RPC is
+// unreachable from the visitor's network, so one RPC outage (or a
+// restrictive proxy) does not blank the whole board.
+export const RPC_FALLBACK_URL = "https://rpc.latest.testnets.gno.land:443";
 export const REALM_PATH =
   "gno.land/r/g1mm2telvzvhy68uhclhsu4xmwrn3p0srt663x3g/tavern";
 export const GNOWEB_URL =
@@ -23,13 +27,19 @@ export interface Submission {
   proof: string;
 }
 
-let providerPromise: Promise<GnoJSONRPCProvider> | null = null;
+const providers: (Promise<GnoJSONRPCProvider> | null)[] = [null, null];
+
+function providerAt(index: number): Promise<GnoJSONRPCProvider> {
+  if (!providers[index]) {
+    providers[index] = GnoJSONRPCProvider.create(
+      index === 0 ? RPC_URL : RPC_FALLBACK_URL,
+    );
+  }
+  return providers[index] as Promise<GnoJSONRPCProvider>;
+}
 
 export function getProvider(): Promise<GnoJSONRPCProvider> {
-  if (!providerPromise) {
-    providerPromise = GnoJSONRPCProvider.create(RPC_URL);
-  }
-  return providerPromise;
+  return providerAt(0);
 }
 
 /**
@@ -47,6 +57,16 @@ export function unwrapGnoString(raw: string): string {
     }
   }
   return raw;
+}
+
+/**
+ * Gno prints scalars as e.g. "(6000000 int64)" — pull out the first
+ * integer. (A naive strip-non-digits keeps the "64" from the type
+ * suffix and turns 6,000,000 into 600,000,064.)
+ */
+export function parseGnoInt(raw: string): number {
+  const m = unwrapGnoString(raw).match(/-?\d+/);
+  return m ? Number(m[0]) : 0;
 }
 
 export function parseBounties(listRaw: string): Bounty[] {
@@ -91,7 +111,16 @@ export interface BoardData {
 }
 
 export async function fetchBoard(): Promise<BoardData> {
-  const provider = await getProvider();
+  try {
+    return await fetchBoardFrom(await providerAt(0));
+  } catch {
+    // Primary RPC unreachable from this network — retry once against
+    // the alias RPC before surfacing the error.
+    return await fetchBoardFrom(await providerAt(1));
+  }
+}
+
+async function fetchBoardFrom(provider: GnoJSONRPCProvider): Promise<BoardData> {
   const [listRaw, escrowRaw, countRaw, height] = await Promise.all([
     provider.evaluateExpression(REALM_PATH, "ListBounties()"),
     provider.evaluateExpression(REALM_PATH, "EscrowTotal()"),
@@ -99,8 +128,8 @@ export async function fetchBoard(): Promise<BoardData> {
     provider.getBlockNumber(),
   ]);
   const bounties = parseBounties(listRaw);
-  const escrowUgnot = Number(unwrapGnoString(escrowRaw).replace(/[^0-9-]/g, ""));
-  const bountyCount = Number(unwrapGnoString(countRaw).replace(/[^0-9]/g, ""));
+  const escrowUgnot = parseGnoInt(escrowRaw);
+  const bountyCount = parseGnoInt(countRaw);
   const submissionsByBounty: Record<number, Submission[]> = {};
   await Promise.all(
     bounties
